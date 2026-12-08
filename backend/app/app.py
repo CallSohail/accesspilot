@@ -9,20 +9,9 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .assistant import Assistant
-from .config import load_settings
-from .jobstore import JobStore
 from .routers import router
+from .state import AppState, app_lifespan
 from . import __version__
-
-
-class _State:
-    """Holds process-lifetime singletons (settings, store, assistant)."""
-
-    def __init__(self) -> None:
-        self.settings = load_settings()
-        self.store = JobStore()
-        self.assistant = Assistant(self.settings)
 
 
 app = FastAPI(
@@ -33,9 +22,10 @@ app = FastAPI(
         "a provider is explicitly configured and opted into."
     ),
     version=__version__,
+    lifespan=app_lifespan,
 )
 
-app.state = _State()
+app.state = AppState()
 
 app.add_middleware(
     CORSMiddleware,

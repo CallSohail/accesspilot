@@ -80,14 +80,41 @@ def _is_tagged(doc: Any) -> bool:
         return False
 
 
-def _text_in_rect(words: list[Any], x0: float, y0: float, x1: float, y1: float) -> str:
-    picked: list[str] = []
+# Word bucketing: quantize word positions so _text_in_rect scans only a
+# handful of cells instead of every word on the page (O(n*m) -> ~O(1) per link).
+_WORD_CELL_SIZE = 64.0
+
+
+def _build_word_cells(words: list[Any]) -> dict[tuple[int, int], list[Any]]:
+    cells: dict[tuple[int, int], list[Any]] = {}
     for w in words:
-        wx0, wy0, wx1, wy1, word = w[0], w[1], w[2], w[3], w[4]
-        cx = (wx0 + wx1) / 2.0
-        cy = (wy0 + wy1) / 2.0
-        if x0 <= cx <= x1 and y0 <= cy <= y1:
-            picked.append(word)
+        cx = (w[0] + w[2]) / 2.0
+        cy = (w[1] + w[3]) / 2.0
+        cells.setdefault(
+            (int(cx // _WORD_CELL_SIZE), int(cy // _WORD_CELL_SIZE)), []
+        ).append(w)
+    return cells
+
+
+def _text_in_rect(
+    cells: dict[tuple[int, int], list[Any]],
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+) -> str:
+    # Scan cells overlapping the rect plus a one-cell margin.
+    cx0, cy0 = int(x0 // _WORD_CELL_SIZE) - 1, int(y0 // _WORD_CELL_SIZE) - 1
+    cx1, cy1 = int(x1 // _WORD_CELL_SIZE) + 1, int(y1 // _WORD_CELL_SIZE) + 1
+    picked: list[str] = []
+    for cx in range(cx0, cx1 + 1):
+        for cy in range(cy0, cy1 + 1):
+            for w in cells.get((cx, cy), ()):
+                wx0, wy0, wx1, wy1, word = w[0], w[1], w[2], w[3], w[4]
+                ccx = (wx0 + wx1) / 2.0
+                ccy = (wy0 + wy1) / 2.0
+                if x0 <= ccx <= x1 and y0 <= ccy <= y1:
+                    picked.append(word)
     return " ".join(picked).strip()
 
 
@@ -100,9 +127,14 @@ def extract_pdf(path: Path) -> Extraction:
             return result
 
         # First pass: estimate the body font size from all text spans.
+        # Cache each page's dict so the second (block-building) pass does
+        # not re-extract the whole document.
+        page_dicts: list[dict] = []
         all_sizes: list[float] = []
         for page in doc:
-            for block in page.get_text("dict").get("blocks", []):
+            page_dict = page.get_text("dict")
+            page_dicts.append(page_dict)
+            for block in page_dict.get("blocks", []):
                 if block.get("type") != 0:
                     continue
                 for line in block.get("lines", []):
@@ -113,8 +145,8 @@ def extract_pdf(path: Path) -> Extraction:
 
         index = 0
         for page_number, page in enumerate(doc, start=1):
-            # 1) Text blocks.
-            for block in page.get_text("dict").get("blocks", []):
+            # 1) Text blocks (from the cached dicts).
+            for block in page_dicts[page_number - 1].get("blocks", []):
                 if block.get("type") != 0:  # text block only
                     continue
                 text_parts: list[str] = []
@@ -139,14 +171,15 @@ def extract_pdf(path: Path) -> Extraction:
                 )
 
             # 2) External links on this page, with their visible anchor text.
-            words = page.get_text("words")
+            # Bucket words once per page instead of rescanning per link.
+            word_cells = _build_word_cells(page.get_text("words"))
             for link in page.get_links():
                 if link.get("kind") not in (pymupdf.LINK_URI, pymupdf.LINK_LAUNCH):
                     continue
                 rect = link.get("from")
                 if rect is None:
                     continue
-                label = _text_in_rect(words, rect.x0, rect.y0, rect.x1, rect.y1)
+                label = _text_in_rect(word_cells, rect.x0, rect.y0, rect.x1, rect.y1)
                 if not label:
                     continue  # no visible anchor text -> nothing to judge
                 index += 1

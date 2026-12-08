@@ -38,11 +38,15 @@ export function AssistantPanel({
     setError(null);
     try {
       const res = await api.askAssistant(q, buildContext(report));
+      // Reset both pieces of state together so an old error can never be
+      // shown next to a stale (or new) response.
       setLastResponse(res);
       if (!res.ok) {
         // The backend returns ok:false with an explanatory error string
         // (e.g. how to enable AI when it is not configured).
         setError(res.error ?? 'The assistant returned no answer.');
+      } else {
+        setError(null);
       }
     } catch (err) {
       setLastResponse(null);

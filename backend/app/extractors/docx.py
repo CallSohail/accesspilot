@@ -33,40 +33,48 @@ def _heading_level(style_name: str) -> int | None:
     return None
 
 
-def _has_inline_image(paragraph) -> bool:
+def _drawings(paragraph) -> list:
+    """Return the w:drawing elements in a paragraph (empty list on error)."""
     try:
-        import docx  # local import to keep module import light
+        from docx.oxml.ns import qn
 
-        # Inline shapes live on the run's XML; check for blip/drawing elements.
-        xml = paragraph._p.xml
-        return "<a:blip " in xml or "<w:drawing>" in xml or "graphicData" in xml
+        return paragraph._p.findall(".//" + qn("w:drawing"))
     except Exception:  # pragma: no cover
-        return False
+        return []
 
 
-def _image_has_title(paragraph) -> bool | None:
-    """Return True/False if a title/alt is present, None if unknown."""
+def _image_alt_statuses(paragraph) -> list[bool | None]:
+    """Per-drawing alt-text status: True/False if a title exists, else None.
+
+    Checked per drawing so a title on one image never leaks onto another.
+    """
     try:
-        xml = paragraph._p.xml
-        if "<w:drawing>" in xml:
-            # a:title is the accessible-name element inside a drawing.
-            return ("<a:title " in xml) or ("<a:title>" in xml)
+        from docx.oxml.ns import qn
+
+        statuses: list[bool | None] = []
+        for drawing in _drawings(paragraph):
+            if not drawing.findall(".//" + qn("a:blip")):
+                continue  # not an image drawing
+            titles = drawing.findall(".//" + qn("a:title"))
+            statuses.append(any((t.text or "").strip() for t in titles))
+        return statuses
     except Exception:  # pragma: no cover
-        pass
-    return None
+        return []
 
 
-def _hyperlink_label(paragraph) -> str | None:
-    """Return the visible text of a hyperlink run, or None."""
+def _hyperlink_labels(paragraph) -> list[str]:
+    """Visible text of each hyperlink in the paragraph (not the whole text)."""
     try:
-        # python-docx exposes hyperlinks via w:hyperlink in the run XML.
-        xml = paragraph._p.xml
-        if "<w:hyperlink " in xml or "<w:hyperlink>" in xml:
-            # The hyperlink's visible text is part of the paragraph text.
-            return paragraph.text.strip() or None
+        from docx.oxml.ns import qn
+
+        labels: list[str] = []
+        for hl in paragraph._p.findall(".//" + qn("w:hyperlink")):
+            text = "".join(node.text or "" for node in hl.findall(".//" + qn("w:t")))
+            if text.strip():
+                labels.append(text.strip())
+        return labels
     except Exception:  # pragma: no cover
-        pass
-    return None
+        return []
 
 
 def extract_docx(path: Path) -> Extraction:
@@ -90,10 +98,12 @@ def extract_docx(path: Path) -> Extraction:
             paragraph = Paragraph(child, document)
             text = paragraph.text.strip()
             style = paragraph.style.name if paragraph.style is not None else ""
-            has_img = _has_inline_image(paragraph)
-            if has_img:
+
+            # One IMAGE block per image drawing in the paragraph; the
+            # paragraph text (if any) is emitted separately below so a
+            # caption is never double-counted as part of the image.
+            for alt in _image_alt_statuses(paragraph):
                 image_count += 1
-                alt = _image_has_title(paragraph)
                 if alt is True:
                     image_with_title += 1
                 index += 1
@@ -101,16 +111,16 @@ def extract_docx(path: Path) -> Extraction:
                     Block(
                         index=index,
                         kind=BlockType.IMAGE,
-                        text="" if not text else text[:300],
+                        text="",
                         has_alt_text=alt,
                     )
                 )
-                if not text:
-                    continue
+
             if not text:
                 continue
             level = _heading_level(style)
-            link_label = _hyperlink_label(paragraph) if text else None
+            labels = _hyperlink_labels(paragraph)
+            link_label = labels[0] if labels else None
             index += 1
             kind = (
                 BlockType.HEADING

@@ -143,18 +143,16 @@ def test_analyze_missing_report_404(client):
 # --------------------------------------------------------------------------- #
 
 
-def test_malformed_pdf_returns_500_with_detail(client):
-    # A file that claims to be PDF but is not — PyMuPDF raises on open.
+def test_malformed_pdf_rejected_by_content_check(client):
+    # A file that claims to be PDF but is not — the magic-byte check rejects
+    # it before extraction. The response must be structured (no HTML page)
+    # and must not leak internal exception text.
     resp = client.post(
         "/api/analyze",
         files={"file": ("broken.pdf", b"definitely not a pdf", "application/pdf")},
     )
-    # The extractor wraps errors gracefully; either we get 200 with warnings
-    # or 500 with a detail message. Both are acceptable; we assert no unhandled
-    # exception (no HTML error page).
-    assert resp.status_code in (200, 500)
-    if resp.status_code == 500:
-        assert "detail" in resp.json()
+    assert resp.status_code == 415
+    assert "detail" in resp.json()
 
 
 # --------------------------------------------------------------------------- #
@@ -178,3 +176,52 @@ def test_assistant_min_length(client):
     resp = client.post("/api/assistant", json={"question": ""})
     # Pydantic enforces min_length=1
     assert resp.status_code == 422
+
+
+# --------------------------------------------------------------------------- #
+# Regression: unique finding ids, header safety, sniffing
+# --------------------------------------------------------------------------- #
+
+
+def test_finding_ids_are_unique(client):
+    pdf_bytes = _make_pdf_bytes()
+    resp = client.post(
+        "/api/analyze",
+        files={"file": ("course.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert resp.status_code == 200, resp.text
+    ids = [f["id"] for f in resp.json()["findings"]]
+    assert len(ids) == len(set(ids)), "finding ids must be unique"
+
+
+def test_download_filename_header_is_safe(client):
+    # The sanitizer must strip quotes/CRLF that could forge the header.
+    from app.routers import _header_safe_filename
+
+    assert '"' not in _header_safe_filename('evil"; x=".pdf')
+    assert "\r" not in _header_safe_filename("file\r\nX-Injected: 1.pdf")
+    assert _header_safe_filename('""') == "report"
+
+    resp = client.post(
+        "/api/analyze",
+        files={"file": ("report.pdf", _make_pdf_bytes(), "application/pdf")},
+    )
+    report_id = resp.json()["report_id"]
+    j = client.get(f"/api/reports/{report_id}/download.json")
+    header = j.headers["content-disposition"]
+    # Exactly two filename parts: ascii fallback + RFC 5987 form; no
+    # unbalanced quotes injected by the client.
+    assert header.count('"') == 2
+    assert "\r" not in header and "\n" not in header
+
+
+def test_renamed_file_rejected(client):
+    # A zip container (as .docx/.pptx are) but not OOXML: sniffing rejects.
+    resp = client.post(
+        "/api/analyze",
+        files={
+            "file": ("fake.docx", b"PK\x03\x04garbage-not-ooxml", "application/docx")
+        },
+    )
+    assert resp.status_code == 415
+    assert "detail" in resp.json()

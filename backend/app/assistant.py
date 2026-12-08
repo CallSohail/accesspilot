@@ -33,8 +33,10 @@ _SYSTEM_PROMPT = (
 
 
 class Assistant:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, client: httpx.Client | None = None) -> None:
         self.s = settings
+        # Optional shared client for connection reuse; created lazily if absent.
+        self._client = client
 
     def _configured(self) -> bool:
         return self.s.ai_configured()
@@ -87,31 +89,31 @@ class Assistant:
         url = self.s.ai_base_url.rstrip("/") + "/chat/completions"
 
         try:
-            with httpx.Client(timeout=self.s.ai_timeout_seconds) as client:
-                resp = client.post(url, headers=self._headers(), json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-                answer = (
-                    data.get("choices", [{}])[0]
-                    .get("message", {})
-                    .get("content", "")
-                    .strip()
-                )
-                if not answer:
-                    return {
-                        "ok": False,
-                        "answer": "",
-                        "model": self.s.ai_model,
-                        "provider_configured": True,
-                        "error": "The provider returned an empty response.",
-                    }
+            client = self._client or httpx.Client(timeout=self.s.ai_timeout_seconds)
+            resp = client.post(url, headers=self._headers(), json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            answer = (
+                data.get("choices", [{}])[0]
+                .get("message", {})
+                .get("content", "")
+                .strip()
+            )
+            if not answer:
                 return {
-                    "ok": True,
-                    "answer": answer,
-                    "model": data.get("model", self.s.ai_model),
+                    "ok": False,
+                    "answer": "",
+                    "model": self.s.ai_model,
                     "provider_configured": True,
-                    "error": None,
+                    "error": "The provider returned an empty response.",
                 }
+            return {
+                "ok": True,
+                "answer": answer,
+                "model": data.get("model", self.s.ai_model),
+                "provider_configured": True,
+                "error": None,
+            }
         except httpx.HTTPStatusError as exc:
             return {
                 "ok": False,

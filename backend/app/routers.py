@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 
 from .analysis import Analysis
 from .assistant import Assistant
 from .config import Settings
 from .jobstore import JobStore
+from .state import AppState
 from .models import (
     AssistantRequest,
     AssistantResponse,
@@ -27,24 +31,21 @@ _EXT_TO_KIND = {
 }
 
 
-def get_store() -> JobStore:
-    from . import app as app_module
-
-    # ``app_module`` is the ``app.app`` module; the FastAPI instance (which
-    # carries ``.state``) is the module-level ``app`` name inside it.
-    return app_module.app.state.store
+def get_state(request: Request) -> AppState:
+    """Access the app-level singletons via the request's app instance."""
+    return request.app.state
 
 
-def get_assistant() -> Assistant:
-    from . import app as app_module
-
-    return app_module.app.state.assistant
+def get_store(state: AppState = Depends(get_state)) -> JobStore:
+    return state.store
 
 
-def get_settings() -> Settings:
-    from . import app as app_module
+def get_assistant(state: AppState = Depends(get_state)) -> Assistant:
+    return state.assistant
 
-    return app_module.app.state.settings
+
+def get_settings(state: AppState = Depends(get_state)) -> Settings:
+    return state.settings
 
 
 def _detect_kind(filename: str) -> DocumentKind | None:
@@ -53,6 +54,52 @@ def _detect_kind(filename: str) -> DocumentKind | None:
         if lower.endswith(ext):
             return kind
     return None
+
+
+_MAGIC_BYTES: dict[DocumentKind, bytes] = {
+    DocumentKind.PDF: b"%PDF",
+    # DOCX and PPTX are ZIP containers.
+    DocumentKind.DOCX: b"PK\x03\x04",
+    DocumentKind.PPTX: b"PK\x03\x04",
+}
+
+
+def _sniff_kind(head: bytes) -> DocumentKind | None:
+    """Best-effort content check so the declared type matches the bytes."""
+    if head.startswith(_MAGIC_BYTES[DocumentKind.PDF]):
+        return DocumentKind.PDF
+    if head.startswith(_MAGIC_BYTES[DocumentKind.DOCX]):
+        # Both OOXML formats are ZIPs; distinguish by the first entry name.
+        if b"word/" in head or b"_rels/.rels" in head:
+            return DocumentKind.DOCX
+        if b"ppt/" in head:
+            return DocumentKind.PPTX
+        return None
+    return None
+
+
+def _header_safe_filename(name: str) -> str:
+    """Strip characters that could break or forge a Content-Disposition header."""
+    safe = "".join(c for c in name if c.isprintable() and c not in '"\\\r\n')
+    return safe.strip() or "report"
+
+
+async def _read_limited(file: UploadFile, max_bytes: int) -> bytes:
+    """Stream the upload, aborting as soon as the size limit is exceeded."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File exceeds the {max_bytes // (1024 * 1024)} MB upload limit.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.get("/health")
@@ -85,16 +132,19 @@ async def analyze(
         )
 
     max_bytes = settings.max_upload_mb * 1024 * 1024
-    data = await file.read()
+    data = await _read_limited(file, max_bytes)
     if len(data) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="The uploaded file is empty.",
         )
-    if len(data) > max_bytes:
+
+    # Verify the bytes match the declared extension (rejects renamed files).
+    sniffed = _sniff_kind(data[:16])
+    if sniffed is None or sniffed != kind:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File exceeds the {settings.max_upload_mb} MB upload limit.",
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="File content does not match its extension. Upload a real .pdf, .docx, or .pptx file.",
         )
 
     job_id = new_job_id()
@@ -102,16 +152,18 @@ async def analyze(
     try:
         path = storage.save_upload(data, name)
         analysis = Analysis(path=path, kind=kind, size_bytes=len(data), filename=name)
-        report = analysis.run()
+        # Extraction is CPU-bound; keep it off the event loop.
+        report = await run_in_threadpool(analysis.run)
         store.add(report)
         return report
     except HTTPException:
         raise
     except Exception as exc:
+        # Log server-side detail; return a generic message to the client.
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Analysis failed: {exc.__class__.__name__}: {exc}",
-        )
+            detail="Analysis failed. Please retry with a different file.",
+        ) from exc
     finally:
         storage.dispose()
 
@@ -136,12 +188,14 @@ def download_json(report_id: str, store: JobStore = Depends(get_store)) -> Respo
     report = store.get(report_id)
     if report is None:
         raise HTTPException(status_code=404, detail="Report not found or expired.")
-    safe = report.document.filename or "report"
+    safe = _header_safe_filename(report.document.filename or "report")
     return Response(
         content=to_json(report),
         media_type="application/json",
         headers={
-            "Content-Disposition": f'attachment; filename="{safe}.accesspilot.json"'
+            "Content-Disposition":
+                f'attachment; filename="{safe}.accesspilot.json"; '
+                f"filename*=UTF-8''{quote(safe + '.accesspilot.json')}"
         },
     )
 
@@ -154,12 +208,14 @@ def download_html(report_id: str, store: JobStore = Depends(get_store)) -> Respo
     report = store.get(report_id)
     if report is None:
         raise HTTPException(status_code=404, detail="Report not found or expired.")
-    safe = report.document.filename or "report"
+    safe = _header_safe_filename(report.document.filename or "report")
     return Response(
         content=to_html(report),
         media_type="text/html",
         headers={
-            "Content-Disposition": f'attachment; filename="{safe}.accesspilot.html"'
+            "Content-Disposition":
+                f'attachment; filename="{safe}.accesspilot.html"; '
+                f"filename*=UTF-8''{quote(safe + '.accesspilot.html')}"
         },
     )
 

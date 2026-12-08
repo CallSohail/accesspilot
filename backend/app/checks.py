@@ -18,10 +18,14 @@ Design rules:
 
 from __future__ import annotations
 
+import itertools
 from collections import Counter
 from dataclasses import dataclass
 
 from .models import Block, BlockType, DocumentKind, Finding, FindingSource, Severity
+
+# Monotonic counter guaranteeing every finding gets a unique id within a run.
+_ID_SEQ = itertools.count(1)
 
 # Generic link labels that provide no useful context when read in isolation.
 _GENERIC_LINK_LABELS = {
@@ -72,7 +76,7 @@ def _mk(
     suggestion: str | None = None,
 ) -> Finding:
     return Finding(
-        id=f"{rule}#{block_index or 0}",
+        id=f"{rule}#{next(_ID_SEQ)}",
         rule=rule,
         severity=severity,
         source=source,
